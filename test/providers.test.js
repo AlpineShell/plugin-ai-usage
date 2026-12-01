@@ -22,6 +22,7 @@ const {
   parseAntigravityModels,
   parseCredentialBlob,
   readAntigravityFileToken,
+  refreshAntigravitySignIn,
   tokenFromCredential,
 } = require('../lib/antigravity')
 const { readEnabledProviders, setProviderEnabled } = require('../lib/providerPrefs')
@@ -177,23 +178,122 @@ describe('Antigravity usage parser and fetcher', () => {
       fetched = true
       return { ok: true, status: 200, text: async () => '{}' }
     }
+    let signInRefreshes = 0
+    const refreshSignIn = async () => {
+      signInRefreshes += 1
+      return false
+    }
     const missing = createAntigravityFetcher({
       fetchJson,
       clampPercent,
       resetMs,
       readCredential: async () => null,
       readFileToken: () => null,
+      refreshSignIn,
     })
     expect((await missing({ fetchImpl: fakeFetch })).status).toBe('no_credentials')
+    expect(signInRefreshes).toBe(0)
     const expired = createAntigravityFetcher({
       fetchJson,
       clampPercent,
       resetMs,
       readCredential: async () => ({ token: { access_token: 'ya29.old', expiry: new Date(Date.now() - 1000).toISOString() } }),
       readFileToken: () => null,
+      refreshSignIn,
     })
     expect((await expired({ fetchImpl: fakeFetch })).status).toBe('expired')
+    expect(signInRefreshes).toBe(1)
     expect(fetched).toBe(false)
+  })
+
+  test('lets the Antigravity CLI refresh an expired sign-in, then reads the new token', async () => {
+    let clock = Date.parse('2026-12-01T10:31:00Z')
+    let storedExpiry = clock - 60000
+    let storedAccessToken = 'ya29.expired'
+    let signInRefreshes = 0
+    const seenAuth = []
+    const fetchUsage = createAntigravityFetcher({
+      fetchJson,
+      clampPercent,
+      resetMs,
+      homedir: os.tmpdir(),
+      now: () => clock,
+      readActivityMs: () => 0,
+      readFileToken: () => null,
+      readCredential: async () => ({ token: { access_token: storedAccessToken, expiry: new Date(storedExpiry).toISOString() } }),
+      refreshSignIn: async () => {
+        signInRefreshes += 1
+        storedAccessToken = 'ya29.refreshed'
+        storedExpiry = clock + 3600000
+        return true
+      },
+    })
+    const result = await fetchUsage({
+      fetchImpl: async (url, opts) => {
+        seenAuth.push(opts.headers.Authorization)
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            url.includes('loadCodeAssist')
+              ? '{}'
+              : JSON.stringify({ models: { flash: { modelProvider: 'MODEL_PROVIDER_GOOGLE', quotaInfo: { remainingFraction: 0.5, resetTime: '2026-12-01T18:00:00Z' } } } }),
+        }
+      },
+    })
+    expect(result.status).toBe('ok')
+    expect(signInRefreshes).toBe(1)
+    expect(seenAuth.every((auth) => auth === 'Bearer ya29.refreshed')).toBe(true)
+  })
+
+  test('waits fifteen minutes before asking the Antigravity CLI to refresh again after it could not', async () => {
+    let clock = Date.parse('2026-12-01T10:31:00Z')
+    let signInRefreshes = 0
+    const fetchUsage = createAntigravityFetcher({
+      fetchJson,
+      clampPercent,
+      resetMs,
+      homedir: os.tmpdir(),
+      now: () => clock,
+      readActivityMs: () => 0,
+      readFileToken: () => null,
+      readCredential: async () => ({ token: { access_token: 'ya29.revoked', expiry: new Date(clock - 3600000).toISOString() } }),
+      refreshSignIn: async () => {
+        signInRefreshes += 1
+        return false
+      },
+    })
+    const fakeFetch = async () => ({ ok: true, status: 200, text: async () => '{}' })
+    expect((await fetchUsage({ fetchImpl: fakeFetch })).status).toBe('expired')
+    clock += 60000
+    expect((await fetchUsage({ fetchImpl: fakeFetch })).status).toBe('expired')
+    expect(signInRefreshes).toBe(1)
+    clock += 900000
+    expect((await fetchUsage({ fetchImpl: fakeFetch })).status).toBe('expired')
+    expect(signInRefreshes).toBe(2)
+  })
+
+  test('refreshes the sign-in by running agy models hidden, and only on Windows', async () => {
+    const calls = []
+    const execFileImpl = (file, args, options, callback) => {
+      calls.push({ file, args, options })
+      callback(null, '', '')
+    }
+    const refreshed = await refreshAntigravitySignIn({
+      platform: 'win32',
+      execFileImpl,
+      env: { LOCALAPPDATA: path.join(path.sep, 'local') },
+      existsSync: () => true,
+    })
+    expect(refreshed).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].file).toBe(path.join(path.sep, 'local', 'agy', 'bin', 'agy.exe'))
+    expect(calls[0].args).toEqual(['models'])
+    expect(calls[0].options.windowsHide).toBe(true)
+    const failing = (file, args, options, callback) => callback(new Error('not logged in'))
+    expect(await refreshAntigravitySignIn({ platform: 'win32', execFileImpl: failing, env: {}, existsSync: () => false })).toBe(false)
+    expect(await refreshAntigravitySignIn({ platform: 'linux', execFileImpl })).toBe(false)
+    expect(calls).toHaveLength(1)
   })
 
   test('picks up a fresh T3 Code antigravity-oauth-token file without calling Windows Credential Manager', async () => {
@@ -273,6 +373,7 @@ describe('Antigravity usage parser and fetcher', () => {
       now: () => clock,
       readActivityMs: () => activityMs,
       readFileToken: () => null,
+      refreshSignIn: async () => false,
     })
     expect((await fetchUsage({ fetchImpl: fakeFetch })).status).toBe('expired')
     clock += 60000
