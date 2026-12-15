@@ -7,8 +7,11 @@ const {
   resetMs,
   fetchJson,
   claudePlanName,
+  formatPlanName,
   fetchClaudeUsage,
   parseClaudeUsage,
+  fetchCodexUsage,
+  parseCodexUsage,
   parseOpencodeUsage,
   resolveOpencodeKey,
   saveOpencodeKey,
@@ -40,6 +43,10 @@ describe('plugin manifest', () => {
     expect(manifest.renderer).toBe('index.js')
     const keys = manifest.contributes.settings.map((setting) => setting.key)
     expect(keys).toEqual(['pillIcon', 'barSource'])
+    const pillOptions = manifest.contributes.settings[0].options.map((option) => option.value)
+    const barOptions = manifest.contributes.settings[1].options.map((option) => option.value)
+    expect(pillOptions).toContain('codex')
+    expect(barOptions).toContain('codex')
   })
 })
 
@@ -89,6 +96,176 @@ describe('Claude usage parser', () => {
     expect(parsed.barPercent).toBe(33)
     expect(parsed.limits).toHaveLength(1)
     expect(parsed.limits[0].label).toBe('Weekly')
+  })
+})
+
+describe('Codex usage parser and fetcher', () => {
+  const helpers = { clampPercent, resetMs, formatPlanName }
+
+  function makeJwt(payload) {
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url')
+    const body = Buffer.from(JSON.stringify(payload)).toString('base64url')
+    return `${header}.${body}.sig`
+  }
+
+  test('maps session, weekly, code review, and additional limits', () => {
+    const now = 1797336404000
+    const parsed = parseCodexUsage(
+      {
+        plan_type: 'plus',
+        rate_limit: {
+          primary_window: { used_percent: 58, limit_window_seconds: 18000, reset_after_seconds: 15715, reset_at: 1797352119 },
+          secondary_window: { used_percent: 9, limit_window_seconds: 604800, reset_after_seconds: 602515, reset_at: 1797938919 },
+        },
+        code_review_rate_limit: {
+          primary_window: { used_percent: 25, limit_window_seconds: 604800, reset_at: 1797938919 },
+        },
+        additional_rate_limits: [
+          {
+            limit_name: 'GPT-5.3-Codex-Spark',
+            rate_limit: {
+              primary_window: { used_percent: 14, limit_window_seconds: 18000, reset_at: 1797352119 },
+            },
+          },
+        ],
+      },
+      null,
+      { ...helpers, now },
+    )
+    expect(parsed.id).toBe('codex')
+    expect(parsed.status).toBe('ok')
+    expect(parsed.plan).toBe('Plus')
+    expect(parsed.barKind).toBe('session')
+    expect(parsed.barPercent).toBe(58)
+    expect(parsed.barResetsAtMs).toBe(1797352119000)
+    expect(parsed.limits.map((l) => [l.label, l.percent, l.active])).toEqual([
+      ['Session · 5h', 58, true],
+      ['Weekly', 9, true],
+      ['Code review', 25, true],
+      ['GPT-5.3-Codex-Spark', 14, true],
+    ])
+  })
+
+  test('marks an untouched session window idle and falls back to weekly when primary is absent', () => {
+    const now = 1797336404000
+    const idle = parseCodexUsage(
+      {
+        plan_type: 'pro',
+        rate_limit: {
+          primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_after_seconds: 18000, reset_at: 1797354404 },
+          secondary_window: { used_percent: 4, limit_window_seconds: 604800, reset_after_seconds: 500000, reset_at: 1797836404 },
+        },
+      },
+      null,
+      { ...helpers, now },
+    )
+    expect(idle.limits[0].active).toBe(false)
+    expect(idle.limits[1].active).toBe(true)
+
+    const weeklyOnly = parseCodexUsage(
+      {
+        rate_limit: {
+          primary_window: null,
+          secondary_window: { used_percent: 31, limit_window_seconds: 604800, reset_after_seconds: 300000 },
+        },
+      },
+      'Team',
+      { ...helpers, now },
+    )
+    expect(weeklyOnly.plan).toBe('Team')
+    expect(weeklyOnly.barKind).toBe('weekly')
+    expect(weeklyOnly.barPercent).toBe(31)
+    expect(weeklyOnly.barResetsAtMs).toBe(now + 300000000)
+  })
+
+  test('reads auth.json from CODEX_HOME, sends bearer and account headers, and handles auth and rate limit states', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-codex-'))
+    const now = 1797336404000
+    try {
+      expect((await fetchCodexUsage({ env: { CODEX_HOME: tmpDir }, homedir: tmpDir, now: () => now })).status).toBe('no_credentials')
+
+      fs.writeFileSync(path.join(tmpDir, 'auth.json'), JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: 'sk-test' }))
+      const apiKeyRes = await fetchCodexUsage({ env: { CODEX_HOME: tmpDir }, homedir: tmpDir, now: () => now })
+      expect(apiKeyRes.status).toBe('no_subscription')
+      expect(apiKeyRes.plan).toBe('API key')
+
+      const expiredJwt = makeJwt({
+        exp: Math.floor(now / 1000) - 60,
+        'https://api.openai.com/auth': { chatgpt_plan_type: 'plus', chatgpt_account_id: 'acc-1' },
+      })
+      fs.writeFileSync(path.join(tmpDir, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: expiredJwt } }))
+      let networkCalled = false
+      const expiredRes = await fetchCodexUsage({
+        env: { CODEX_HOME: tmpDir },
+        homedir: tmpDir,
+        now: () => now,
+        fetchImpl: async () => {
+          networkCalled = true
+          return { ok: true, status: 200, text: async () => '{}' }
+        },
+      })
+      expect(expiredRes.status).toBe('expired')
+      expect(expiredRes.plan).toBe('Plus')
+      expect(networkCalled).toBe(false)
+
+      const validJwt = makeJwt({
+        exp: Math.floor(now / 1000) + 3600,
+        'https://api.openai.com/auth': { chatgpt_plan_type: 'plus', chatgpt_account_id: 'acc-jwt' },
+      })
+      fs.writeFileSync(
+        path.join(tmpDir, 'auth.json'),
+        JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: validJwt, account_id: 'acc-explicit' } }),
+      )
+
+      let seenHeaders = null
+      const okRes = await fetchCodexUsage({
+        env: { CODEX_HOME: tmpDir },
+        homedir: tmpDir,
+        now: () => now,
+        fetchImpl: async (_url, opts) => {
+          seenHeaders = opts.headers
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                plan_type: 'plus',
+                rate_limit: {
+                  primary_window: { used_percent: 42, limit_window_seconds: 18000, reset_at: Math.floor(now / 1000) + 7200 },
+                },
+              }),
+          }
+        },
+      })
+      expect(seenHeaders.Authorization).toBe('Bearer ' + validJwt)
+      expect(seenHeaders['ChatGPT-Account-Id']).toBe('acc-explicit')
+      expect(okRes.status).toBe('ok')
+      expect(okRes.barPercent).toBe(42)
+
+      const rateLimited = await fetchCodexUsage({
+        env: { CODEX_HOME: tmpDir },
+        homedir: tmpDir,
+        now: () => now,
+        fetchImpl: async () => ({
+          ok: false,
+          status: 429,
+          headers: { get: (name) => (name === 'retry-after' ? '120' : null) },
+          text: async () => '{}',
+        }),
+      })
+      expect(rateLimited.status).toBe('rate_limited')
+      expect(rateLimited.retryAfterMs).toBe(120000)
+
+      const unauthorized = await fetchCodexUsage({
+        env: { CODEX_HOME: tmpDir },
+        homedir: tmpDir,
+        now: () => now,
+        fetchImpl: async () => ({ ok: false, status: 401, text: async () => '{}' }),
+      })
+      expect(unauthorized.status).toBe('expired')
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -398,6 +575,7 @@ describe('Antigravity usage parser and fetcher', () => {
   test('starts agy acp --login, returns the Google auth URL, submits the code, and refreshes Antigravity', async () => {
     const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-login-'))
     setProviderEnabled(tmpData, 'claude', false)
+    setProviderEnabled(tmpData, 'codex', false)
     setProviderEnabled(tmpData, 'opencode', false)
     try {
       expect(findAgyExecutable({ env: { LOCALAPPDATA: 'C:\\Local' }, existsSync: (p) => p.endsWith('agy.exe') })).toBe(
@@ -455,6 +633,7 @@ describe('Antigravity usage parser and fetcher', () => {
         {
           fetchers: {
             claude: async () => ({ id: 'claude', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
+            codex: async () => ({ id: 'codex', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
             antigravity: async (opts) => {
               if (opts && opts.forceCredentialRead) sawForceRead = true
               if (!signedIn) return { id: 'antigravity', status: 'expired', plan: 'Google AI Pro', barPercent: 0, limits: [] }
@@ -684,9 +863,14 @@ describe('provider preferences', () => {
   test('turns every provider on until one is switched off', () => {
     const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-prefs-'))
     try {
-      expect(readEnabledProviders(tmpData)).toEqual({ claude: true, antigravity: true, opencode: true })
-      expect(setProviderEnabled(tmpData, 'antigravity', false)).toEqual({ claude: true, antigravity: false, opencode: true })
-      expect(readEnabledProviders(tmpData)).toEqual({ claude: true, antigravity: false, opencode: true })
+      expect(readEnabledProviders(tmpData)).toEqual({ claude: true, codex: true, antigravity: true, opencode: true })
+      expect(setProviderEnabled(tmpData, 'antigravity', false)).toEqual({
+        claude: true,
+        codex: true,
+        antigravity: false,
+        opencode: true,
+      })
+      expect(readEnabledProviders(tmpData)).toEqual({ claude: true, codex: true, antigravity: false, opencode: true })
       expect(() => setProviderEnabled(tmpData, 'gemini', true)).toThrow('unknown provider')
     } finally {
       fs.rmSync(tmpData, { recursive: true, force: true })
@@ -697,7 +881,7 @@ describe('provider preferences', () => {
 describe('backend lifecycle', () => {
   test('publishes only the providers switched on and answers the settings commands', async () => {
     const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-backend-'))
-    for (const id of ['claude', 'antigravity', 'opencode']) setProviderEnabled(tmpData, id, false)
+    for (const id of ['claude', 'codex', 'antigravity', 'opencode']) setProviderEnabled(tmpData, id, false)
     const published = []
     let commandHandler = null
     const ctx = {
@@ -716,7 +900,7 @@ describe('backend lifecycle', () => {
       expect(published.length).toBeGreaterThanOrEqual(1)
       expect(published[0].channel).toBe('alpine-shell.ai-usage/usage')
       expect(published[0].data.providers).toEqual({})
-      expect(published[0].data.enabled).toEqual({ claude: false, antigravity: false, opencode: false })
+      expect(published[0].data.enabled).toEqual({ claude: false, codex: false, antigravity: false, opencode: false })
       const status = await commandHandler('provider-status')
       expect(status.enabled.claude).toBe(false)
       expect(typeof status.opencodeKey.configured).toBe('boolean')
@@ -730,6 +914,7 @@ describe('backend lifecycle', () => {
 
   test('persists the last known usage across restarts when rate limited or expired', async () => {
     const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-usage-cache-'))
+    setProviderEnabled(tmpData, 'codex', false)
     setProviderEnabled(tmpData, 'opencode', false)
     const claudeOk = {
       id: 'claude',
@@ -764,6 +949,7 @@ describe('backend lifecycle', () => {
       const stopFirst = startBackend(makeCtx(firstPublished), {
         fetchers: {
           claude: async () => claudeOk,
+          codex: async () => ({ id: 'codex', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
           antigravity: async () => antigravityOk,
           opencode: async () => ({ id: 'opencode', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
         },
@@ -777,6 +963,7 @@ describe('backend lifecycle', () => {
       const stopSecond = startBackend(makeCtx(secondPublished), {
         fetchers: {
           claude: async () => ({ id: 'claude', status: 'rate_limited', retryAfterMs: 300000, plan: 'Max 20x', barPercent: 0, limits: [] }),
+          codex: async () => ({ id: 'codex', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
           antigravity: async () => ({ id: 'antigravity', status: 'expired', plan: 'Google AI Pro', barPercent: 0, limits: [] }),
           opencode: async () => ({ id: 'opencode', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
         },
@@ -793,6 +980,7 @@ describe('backend lifecycle', () => {
       const stopThird = startBackend(makeCtx(thirdPublished), {
         fetchers: {
           claude: async () => ({ id: 'claude', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
+          codex: async () => ({ id: 'codex', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
           antigravity: async () => antigravityOk,
           opencode: async () => ({ id: 'opencode', status: 'no_credentials', plan: null, barPercent: 0, limits: [] }),
         },

@@ -1,5 +1,6 @@
 const {
   fetchClaudeUsage,
+  fetchCodexUsage,
   fetchAntigravityUsage,
   fetchOpencodeUsage,
   resolveOpencodeKey,
@@ -14,6 +15,7 @@ const CHANNEL = 'alpine-shell.ai-usage/usage'
 const POLL_INTERVAL_MS = 60000
 const DEFAULT_FETCHERS = {
   claude: fetchClaudeUsage,
+  codex: fetchCodexUsage,
   antigravity: fetchAntigravityUsage,
   opencode: fetchOpencodeUsage,
 }
